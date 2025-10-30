@@ -1,0 +1,19 @@
+import os,sys
+sys.path.insert(0,os.path.abspath(os.path.join(os.path.dirname(__file__),'..','src')))
+from polymarket.api import get_trades_from_market
+from polymarket.db import save_trades
+from polymarket.db import init_db
+
+
+import sqlite3
+
+def main():
+    init_db()
+    conn=sqlite3.connect('data/polymarket.db')
+    pairs=conn.execute("Select market_id, event_id from markets").fetchall()
+    for market_id,event_id in pairs:
+        trades=get_trades_from_market(event_id,market_id)
+        save_trades(trades, default_market_id=market_id,default_event_id=event_id)
+
+if __name__=="__main__":
+    main()

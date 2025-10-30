@@ -1,0 +1,11 @@
+requests>=2.31
+pandas>=2.2
+numpy>=1.26
+python-dotenv>=1.0
+tenacity>=8.2
+tqdm>=4.66
+matplotlib>=3.8
+seaborn>=0.13
+duckdb>=1.0
+ipykernel>=6.29
+jupyter>=1.0

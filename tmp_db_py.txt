@@ -1,0 +1,203 @@
+import sqlite3
+import json
+def init_db():
+    conn=sqlite3.connect('data/polymarket.db')
+    cur=conn.cursor()
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS tags (
+      id   TEXT PRIMARY KEY,
+      name TEXT,
+      slug TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS events (
+      id         TEXT PRIMARY KEY,
+      slug       TEXT UNIQUE,
+      title      TEXT,
+      startDate  TEXT,
+      endDate    TEXT,
+      active     INTEGER,  -- booleans as 0/1
+      closed     INTEGER,  -- booleans as 0/1
+      volume     REAL
+    );
+
+    CREATE TABLE IF NOT EXISTS event_tags (
+      event_id    TEXT,
+      tag_id      TEXT,
+      is_primary  INTEGER DEFAULT 0,
+      PRIMARY KEY (event_id, tag_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS markets (
+      market_id  TEXT PRIMARY KEY,
+      event_id   TEXT,
+      slug       TEXT,
+      title      TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS trades (
+      proxyWallet  TEXT PRIMARY KEY,
+      market_id    TEXT,
+      event_id     TEXT,
+      side         TEXT,
+      size         TEXT,
+      price        TEXT,
+      timestamp    INTEGER DEFAULT 0,
+    );
+    """)
+    conn.commit()
+    conn.close()
+
+
+def save_events(events, tag, db_url: str = "sqlite:///data/polymarket.db") -> int:
+    """Persist a list of event dicts and link them to tags and markets.
+
+    Parameters
+    - events: list of event JSON dicts (from Gamma tag payload)
+    - tag: driving tag payload or identifier; can be dict with id/name/slug or a string id/slug
+    - db_url: like 'sqlite:///data/polymarket.db' (default)
+
+    Returns
+    - count of events processed
+
+    Notes
+    - Call init_db() once before using this to ensure tables exist.
+    - Booleans are stored as INTEGER 0/1 in SQLite.
+    """
+    db_path = db_url.replace('sqlite:///','')
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.cursor()
+
+        # Normalize the driving tag (if provided)
+        tag_id = None
+        tag_name = None
+        tag_slug = None
+        if isinstance(tag, dict):
+            tag_id = str(tag.get('id') or tag.get('slug') or '') or None
+            tag_name = tag.get('name') or tag.get('label')
+            tag_slug = tag.get('slug')
+        elif isinstance(tag, (str, int)):
+            tag_id = str(tag)
+
+        if tag_id:
+            cur.execute(
+                """
+                INSERT INTO tags(id, name, slug) VALUES(?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  name = excluded.name,
+                  slug = excluded.slug
+                """,
+                (tag_id, tag_name, tag_slug),
+            )
+
+        def _to_int_bool(v):
+            if v is None:
+                return None
+            return 1 if bool(v) else 0
+
+        def _to_float(v):
+            try:
+                return float(v) if v is not None else None
+            except Exception:
+                return None
+
+        count = 0
+        for ev in (events or []):
+            if not isinstance(ev, dict):
+                continue
+            event_id = str(ev.get('id') or '')
+            if not event_id:
+                continue
+
+            slug = ev.get('slug')
+            title = ev.get('title')
+            start_date = ev.get('startDate') or ev.get('start_date')
+            end_date = ev.get('endDate') or ev.get('end_date')
+            active_i = _to_int_bool(ev.get('active'))
+            closed_i = _to_int_bool(ev.get('closed'))
+            volume_f = _to_float(ev.get('volume'))
+
+            # Upsert event row
+            cur.execute(
+                """
+                INSERT INTO events(id, slug, title, startDate, endDate, active, closed, volume)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  slug       = COALESCE(excluded.slug, events.slug),
+                  title      = COALESCE(excluded.title, events.title),
+                  startDate  = COALESCE(excluded.startDate, events.startDate),
+                  endDate    = COALESCE(excluded.endDate, events.endDate),
+                  active     = COALESCE(excluded.active, events.active),
+                  closed     = COALESCE(excluded.closed, events.closed),
+                  volume     = COALESCE(excluded.volume, events.volume)
+                """,
+                (event_id, slug, title, start_date, end_date, active_i, closed_i, volume_f),
+            )
+
+            # Link driving tag → event
+            if tag_id:
+                cur.execute(
+                    """
+                    INSERT INTO event_tags(event_id, tag_id, is_primary) VALUES(?, ?, ?)
+                    ON CONFLICT(event_id, tag_id) DO UPDATE SET
+                      is_primary = CASE WHEN excluded.is_primary = 1 THEN 1 ELSE event_tags.is_primary END
+                    """,
+                    (event_id, tag_id, 0),
+                )
+
+            # Ensure all event tags exist + link them
+            for t in (ev.get('tags') or []):
+                if not isinstance(t, dict):
+                    continue
+                t_id = str(t.get('id') or t.get('slug') or '')
+                if not t_id:
+                    continue
+                t_name = t.get('name') or t.get('label')
+                t_slug = t.get('slug')
+                cur.execute(
+                    """
+                    INSERT INTO tags(id, name, slug) VALUES(?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                      name = excluded.name,
+                      slug = excluded.slug
+                    """,
+                    (t_id, t_name, t_slug),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO event_tags(event_id, tag_id, is_primary) VALUES(?, ?, ?)
+                    ON CONFLICT(event_id, tag_id) DO UPDATE SET
+                      is_primary = CASE WHEN excluded.is_primary = 1 THEN 1 ELSE event_tags.is_primary END
+                    """,
+                    (event_id, t_id, 0),
+                )
+
+            # Markets for this event
+            for m in (ev.get('markets') or []):
+                if not isinstance(m, dict):
+                    continue
+                market_id = str(m.get('id') or '')
+                if not market_id:
+                    continue
+                m_slug = m.get('slug')
+                m_title = m.get('title')
+                cur.execute(
+                    """
+                    INSERT INTO markets(market_id, event_id, slug, title)
+                    VALUES(?, ?, ?, ?)
+                    ON CONFLICT(market_id) DO UPDATE SET
+                      event_id = excluded.event_id,
+                      slug     = COALESCE(excluded.slug, markets.slug),
+                      title    = COALESCE(excluded.title, markets.title)
+                    """,
+                    (market_id, event_id, m_slug, m_title),
+                )
+
+            count += 1
+
+        conn.commit()
+        return count
+    finally:
+        conn.close()
+
